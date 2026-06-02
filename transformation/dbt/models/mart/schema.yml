@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: fct_transactions
+    description: "Core incremental fact table mapping transactions, user profiles, aggregates, and labels."
+    columns:
+      - name: transaction_id
+        description: "Primary key UUID."
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Unique Identifier for the client user."
+        tests:
+          - not_null
+      - name: event_timestamp
+        description: "Timestamp at which transaction occurred."
+        tests:
+          - not_null
+      - name: cumulative_amount_24h
+        description: "Sum of transaction amounts for this user in the preceding 24 hours."
+      - name: tx_count_24h
+        description: "Number of transactions completed by this user in the preceding 24 hours."
+      - name: amount_deviation_from_avg
+        description: "Difference between current transaction amount and the user's historical rolling average amount."

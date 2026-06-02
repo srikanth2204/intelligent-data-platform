@@ -1,0 +1,157 @@
+version: '3.8'
+
+services:
+  # ---------------------------------------------------------------------------
+  # Message Queue Ingestion Core (Kafka)
+  # ---------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Synthetic Stream Producer Service
+  # ---------------------------------------------------------------------------
+  ingestion-producer:
+    build: ./ingestion
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: fintech.transactions.raw
+      PRODUCER_RATE_LIMIT: 25
+
+  # ---------------------------------------------------------------------------
+  # Distributed Streaming Processing Layer (Spark + Delta Lake)
+  # ---------------------------------------------------------------------------
+  spark-master:
+    build: ./transformation
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    environment:
+      SPARK_MODE: master
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+    volumes:
+      - shared-lake-data:/opt/spark/data
+
+  spark-worker:
+    build: ./transformation
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_CORES: 1
+      SPARK_WORKER_MEMORY: 1G
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+    volumes:
+      - shared-lake-data:/opt/spark/data
+
+  # ---------------------------------------------------------------------------
+  # Relational Database backing Airflow metadata and MLflow Tracking Registry
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: platform_admin
+      POSTGRES_PASSWORD: SecretPassword123
+      POSTGRES_DB: platform_metadata
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform_admin -d platform_metadata"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # MLflow Tracking Server
+  # ---------------------------------------------------------------------------
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.3.0
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - BACKEND_STORE_URI=postgresql://platform_admin:SecretPassword123@postgres:5432/platform_metadata
+    command: mlflow server --backend-store-uri postgresql://platform_admin:SecretPassword123@postgres:5432/platform_metadata --default-artifact-root /opt/mlflow/artifacts --host 0.0.0.0 --port 5000
+    volumes:
+      - mlflow-artifacts:/opt/mlflow/artifacts
+
+  # ---------------------------------------------------------------------------
+  # High-Performance Serving Inference API
+  # ---------------------------------------------------------------------------
+  serving-api:
+    build: ./serving
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mlflow
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_MODEL_NAME: TransactionAnomalyDetector
+
+  # ---------------------------------------------------------------------------
+  # Orchestration Engine (Airflow)
+  # ---------------------------------------------------------------------------
+  airflow-webserver:
+    build: ./orchestration/airflow
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - LOAD_EX=n
+      - EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://platform_admin:SecretPassword123@postgres:5432/platform_metadata
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+    command: webserver
+    volumes:
+      - ./orchestration/airflow/dags:/opt/airflow/dags
+
+  airflow-scheduler:
+    build: ./orchestration/airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://platform_admin:SecretPassword123@postgres:5432/platform_metadata
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+    command: scheduler
+    volumes:
+      - ./orchestration/airflow/dags:/opt/airflow/dags
+
+volumes:
+  shared-lake-data:
+  postgres-data:
+  mlflow-artifacts:
